@@ -7,6 +7,24 @@ let controller = null; // AbortController
 
 // --- Utilities ---
 
+function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+}
+
+// AI/model output is rendered as markdown, but must be sanitized before
+// innerHTML: a crafted document could make the model echo back raw HTML/JS
+// (e.g. <img onerror=...>) which would otherwise execute in the browser.
+function renderMarkdown(md) {
+    const html = marked.parse(md || '');
+    if (window.DOMPurify && typeof DOMPurify.sanitize === 'function') {
+        return DOMPurify.sanitize(html);
+    }
+    // Sanitizer unavailable (offline CDN): render as plain text instead
+    return escapeHtml(html.replace(/<[^>]*>/g, ''));
+}
+
 function autoResize(el) {
     el.style.height = 'auto';
     el.style.height = Math.min(el.scrollHeight, 150) + 'px';
@@ -107,7 +125,7 @@ async function handleSend() {
             const { done, value } = await reader.read();
             if (done) break;
             fullText += decoder.decode(value);
-            aiBubble.innerHTML = marked.parse(fullText);
+            aiBubble.innerHTML = renderMarkdown(fullText);
             history.scrollTop = history.scrollHeight;
         }
     } catch (e) {
@@ -129,14 +147,14 @@ async function handleFileUpload(file) {
 
     // File size check (25MB max)
     if (file.size > 25 * 1024 * 1024) {
-        appendMessage('user', `<div class="file-tag"><span class="material-icons-round">description</span> ${file.name}</div>`);
+        appendMessage('user', `<div class="file-tag"><span class="material-icons-round">description</span> ${escapeHtml(file.name)}</div>`);
         appendMessage('ai', '⚠️ File too large (max 25MB). Try a smaller document.');
         return;
     }
 
     toggleState(true);
 
-    const userMsg = `<div class="file-tag"><span class="material-icons-round">description</span> ${file.name}</div> Summarize this document.`;
+    const userMsg = `<div class="file-tag"><span class="material-icons-round">description</span> ${escapeHtml(file.name)}</div> Summarize this document.`;
     appendMessage('user', userMsg);
 
     const aiBubble = appendMessage('ai', '📄 Reading document... <div class="typing-indicator"><div class="dot"></div><div class="dot"></div><div class="dot"></div></div>');
@@ -196,7 +214,7 @@ async function handleFileUpload(file) {
                             let liveMarkdown = `📄 **Analyzing...** (${msg.section}/${totalSections} sections)\n\n---\n\n`;
                             liveMarkdown += renderedSections.join('\n\n');
 
-                            aiBubble.innerHTML = marked.parse(liveMarkdown);
+                            aiBubble.innerHTML = renderMarkdown(liveMarkdown);
 
                             // Animate the last added section
                             const allPs = aiBubble.querySelectorAll('p, strong');
@@ -206,7 +224,7 @@ async function handleFileUpload(file) {
                             }
                         } else if (msg.type === 'complete') {
                             // Final: show overall summary + all sections
-                            aiBubble.innerHTML = marked.parse(msg.summary);
+                            aiBubble.innerHTML = renderMarkdown(msg.summary);
                             aiBubble.style.animation = 'fadeSlideIn 0.5s ease-out';
                         } else if (msg.type === 'error') {
                             aiBubble.innerText = '❌ ' + msg.message;
@@ -220,13 +238,13 @@ async function handleFileUpload(file) {
             if (renderedSections.length > 0 && !aiBubble.innerHTML.includes('Key Points')) {
                 let fallback = '📄 **Partial Summary** (connection interrupted)\n\n---\n\n';
                 fallback += renderedSections.join('\n\n');
-                aiBubble.innerHTML = marked.parse(fallback);
+                aiBubble.innerHTML = renderMarkdown(fallback);
             }
         } else {
             // Short document — direct JSON response
             let data = await res.json();
             if (res.ok) {
-                aiBubble.innerHTML = marked.parse(data.summary);
+                aiBubble.innerHTML = renderMarkdown(data.summary);
             } else {
                 aiBubble.innerText = 'Error: ' + (data.error || 'Unknown');
             }

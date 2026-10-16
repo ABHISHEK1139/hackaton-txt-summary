@@ -10,20 +10,22 @@ from threading import Thread
 
 logger = logging.getLogger(__name__)
 
-try:
-    nltk.data.find('tokenizers/punkt_tab')
-except LookupError:
-    nltk.download('punkt_tab')
+def _ensure_nltk_resource(package, resource_path):
+    """Download an NLTK resource on import, but never let a failed
+    download (e.g. no network) take down the whole import."""
+    try:
+        nltk.data.find(resource_path)
+    except LookupError:
+        try:
+            nltk.download(package)
+        except Exception as e:
+            logger.warning(f"NLTK download of '{package}' failed: {e} "
+                           f"(sent_tokenize/stopwords may fail later)")
 
-try:
-    nltk.data.find('tokenizers/punkt')
-except LookupError:
-    nltk.download('punkt')
 
-try:
-    nltk.data.find('corpora/stopwords')
-except LookupError:
-    nltk.download('stopwords')
+_ensure_nltk_resource('punkt_tab', 'tokenizers/punkt_tab')
+_ensure_nltk_resource('punkt', 'tokenizers/punkt')
+_ensure_nltk_resource('stopwords', 'corpora/stopwords')
 
 # Global model and tokenizer instances to avoid reloading
 _model = None
@@ -233,7 +235,12 @@ def _summarize_single_chunk(text, context="", max_length=150):
     """Summarize a single chunk with optional document context. Fail-safe."""
     if not text or not text.strip():
         return ""
-    
+
+    # Scale min_length with the requested max_length: a fixed 30-token
+    # floor crashes generation when max_length <= 30 and pads short
+    # summaries with filler otherwise.
+    min_length = max(1, min(30, max_length // 2))
+
     try:
         prefix = "summarize: "
         if context:
@@ -250,7 +257,7 @@ def _summarize_single_chunk(text, context="", max_length=150):
                 max_length=max_length,
                 num_beams=4,
                 length_penalty=1.2,
-                min_length=30,
+                min_length=min_length,
                 no_repeat_ngram_size=3,
                 early_stopping=True
             )

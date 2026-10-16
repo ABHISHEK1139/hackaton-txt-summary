@@ -17,8 +17,21 @@
 # ============================================================
 
 # --- STEP 1: Install dependencies ---
-!pip uninstall -y torch_xla 2>/dev/null
-!pip install -q datasets transformers accelerate evaluate rouge_score
+# NOTE: this file is meant to be pasted into a Colab cell. The pip
+# commands are guarded so the file also stays valid plain Python
+# (linting / static analysis / `python -m py_compile` must pass).
+try:
+    _in_notebook = get_ipython() is not None  # noqa: F821
+except NameError:
+    _in_notebook = False
+
+if _in_notebook:
+    import subprocess as _sp
+    import sys as _sys
+    _sp.run([_sys.executable, "-m", "pip", "uninstall", "-y", "torch_xla"],
+            capture_output=True)
+    _sp.run([_sys.executable, "-m", "pip", "install", "-q", "datasets",
+             "transformers", "accelerate", "evaluate", "rouge_score"])
 
 # --- STEP 2: Mount Google Drive ---
 from google.colab import drive

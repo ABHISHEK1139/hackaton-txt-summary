@@ -3,13 +3,13 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-import shutil
 import os
+import re
 import traceback
 import json
 import logging
 from src.config import (
-    CORS_ORIGINS, UPLOAD_DIR, MAX_UPLOAD_MB,
+    CORS_ORIGINS, UPLOAD_DIR, STATIC_DIR, MAX_UPLOAD_MB,
     SUPPORTED_EXTENSIONS, MAX_CHUNK_WORDS,
     MAX_SUMMARY_LENGTH, MAX_SECTION_SUMMARY,
 )
@@ -42,11 +42,19 @@ app = FastAPI(
 )
 
 # ── CORS ──────────────────────────────────────────────────────
-# Allows any external app, frontend, or tool to call this API.
+# A wildcard origin must never be combined with credentials:
+# browsers reject that combination, and it is both broken and
+# overly permissive. Credentialed cross-origin access requires
+# explicit origins via APP_CORS_ORIGINS.
+if CORS_ORIGINS == ["*"]:
+    _cors_origins, _cors_credentials = ["*"], False
+else:
+    _cors_origins, _cors_credentials = CORS_ORIGINS, True
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=CORS_ORIGINS,
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -79,6 +87,65 @@ class SummarizeResponse(BaseModel):
     word_count: int
     sections_processed: int
     summary_length: int
+
+
+# ══════════════════════════════════════════════════════════════
+#  UPLOAD HELPERS (path traversal + size-limit hardening)
+# ══════════════════════════════════════════════════════════════
+
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_upload_path(filename: str) -> str:
+    """
+    Sanitize a user-supplied upload filename: strip any directory
+    components (path traversal), allowlist safe characters, and
+    confine the resolved path inside UPLOAD_DIR.
+    """
+    name = os.path.basename(filename or "")
+    name = _SAFE_FILENAME_RE.sub("_", name).strip("._")
+    if not name:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    path = os.path.abspath(os.path.join(UPLOAD_DIR, name))
+    if path != UPLOAD_DIR and not path.startswith(UPLOAD_DIR + os.sep):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return path
+
+
+class UploadTooLarge(Exception):
+    """Raised when a streaming upload exceeds MAX_UPLOAD_MB."""
+
+
+def _save_upload_limited(upload_file, dest_path: str, max_bytes: int) -> int:
+    """
+    Stream an upload to disk, aborting (and removing the partial
+    file) before max_bytes are exceeded — never write first, check
+    later.
+    """
+    written = 0
+    try:
+        with open(dest_path, "wb") as out:
+            while True:
+                chunk = upload_file.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_bytes:
+                    raise UploadTooLarge()
+                out.write(chunk)
+    except UploadTooLarge:
+        _remove_silently(dest_path)
+        raise
+    return written
+
+
+def _remove_silently(path) -> None:
+    """Delete a temp upload file; never fail the request over cleanup."""
+    try:
+        if path and os.path.isfile(path):
+            os.remove(path)
+    except Exception as e:
+        logger.warning(f"Could not delete temp upload '{path}': {e}")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -154,6 +221,14 @@ async def api_summarize(request: SummarizeRequest):
     if not request.text or not request.text.strip():
         raise HTTPException(status_code=400, detail="Empty text provided")
 
+    # generation needs min_length < max_length (min_length is 30 by
+    # default), so reject unusable values instead of 500ing
+    if not 40 <= request.max_length <= 1000:
+        raise HTTPException(
+            status_code=400,
+            detail="max_length must be between 40 and 1000",
+        )
+
     try:
         load_local_model()
     except Exception as e:
@@ -203,14 +278,16 @@ async def api_upload(file: UploadFile = File(...)):
             detail=f"Unsupported file type: {ext}. Supported: {', '.join(SUPPORTED_EXTENSIONS)}"
         )
 
-    path = os.path.join(UPLOAD_DIR, file.filename)
+    path = _safe_upload_path(file.filename)
     try:
-        with open(path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-
-        file_size = os.path.getsize(path)
-        if file_size > MAX_UPLOAD_MB * 1024 * 1024:
-            raise HTTPException(status_code=400, detail=f"File too large (max {MAX_UPLOAD_MB}MB)")
+        try:
+            file_size = _save_upload_limited(
+                file.file, path, MAX_UPLOAD_MB * 1024 * 1024
+            )
+        except UploadTooLarge:
+            raise HTTPException(
+                status_code=413, detail=f"File too large (max {MAX_UPLOAD_MB}MB)"
+            )
 
         text = get_text(path)
         if not text or not text.strip():
@@ -222,7 +299,7 @@ async def api_upload(file: UploadFile = File(...)):
         chunks = _split_into_sections(text, max_words=MAX_CHUNK_WORDS)
 
         return {
-            "filename": file.filename,
+            "filename": os.path.basename(path),
             "summary": summary,
             "original_length": len(text),
             "word_count": word_count,
@@ -234,6 +311,9 @@ async def api_upload(file: UploadFile = File(...)):
     except Exception as e:
         logger.error(f"Upload API error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        # Uploads are temp inputs, not archives — never accumulate on disk
+        _remove_silently(path)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -280,13 +360,22 @@ async def upload(file: UploadFile = File(...)):
                 content={"error": f"Unsupported file type: {ext}. Supported: {', '.join(SUPPORTED_EXTENSIONS)}"}
             )
 
-        # Save file
-        path = os.path.join(UPLOAD_DIR, file.filename)
-        with open(path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        # Save file (sanitized name, size capped while streaming)
+        try:
+            path = _safe_upload_path(file.filename)
+        except HTTPException as e:
+            return JSONResponse(status_code=e.status_code, content={"error": e.detail})
+        try:
+            file_size = _save_upload_limited(
+                file.file, path, MAX_UPLOAD_MB * 1024 * 1024
+            )
+        except UploadTooLarge:
+            return JSONResponse(
+                status_code=413,
+                content={"error": f"File too large (max {MAX_UPLOAD_MB}MB)"},
+            )
 
-        file_size = os.path.getsize(path)
-        logger.info(f"📄 File saved: {file.filename} ({file_size/1024:.1f} KB)")
+        logger.info(f"📄 File saved: {os.path.basename(path)} ({file_size/1024:.1f} KB)")
 
         # Extract text
         logger.info("📝 Extracting text...")
@@ -318,6 +407,8 @@ async def upload(file: UploadFile = File(...)):
             # Short doc — return summary directly
             logger.info("Short document, single-pass summarization")
             summary = summarize_with_local_model(text)
+            _remove_silently(path)
+            path = None
             return {
                 "summary": summary,
                 "original_length": len(text),
@@ -331,6 +422,13 @@ async def upload(file: UploadFile = File(...)):
         logger.info(f"Long document: {len(chunks)} sections, streaming progress")
 
         def process_sections():
+            # The temp file lives until the stream is fully sent
+            try:
+                yield from _stream_sections()
+            finally:
+                _remove_silently(path)
+
+        def _stream_sections():
             # Send metadata first
             yield json.dumps({
                 "type": "info",
@@ -419,8 +517,10 @@ async def upload(file: UploadFile = File(...)):
         return JSONResponse(status_code=500, content={"error": str(e)})
 
     finally:
-        pass
+        # Uploads are temp inputs — delete unless the streaming
+        # generator (or the short-doc branch) already handled it
+        _remove_silently(path)
 
 
 # ── Static Files (must be last) ──────────────────────────────
-app.mount("/", StaticFiles(directory="static", html=True), name="static")
+app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")

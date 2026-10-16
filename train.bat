@@ -14,18 +14,10 @@ echo.
 
 cd /d "%~dp0training"
 
-:: Check for latest checkpoint automatically
-set RESUME_ARG=
+:: Resume is auto-detected inside summarizer_train.py (find_latest_checkpoint),
+:: so no --resume_from flag is needed or accepted.
 if exist "checkpoints" (
-    :: Find the highest epoch checkpoint
-    set LATEST=0
-    for /D %%d in (checkpoints\epoch-*) do (
-        set LATEST=%%d
-    )
-    if not "!LATEST!"=="0" (
-        set RESUME_ARG=--resume_from !LATEST!
-        echo [*] Found checkpoint: !LATEST!
-    )
+    echo [*] Checkpoint dir found - training will auto-resume if possible.
 )
 
 python summarizer_train.py ^

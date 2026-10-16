@@ -4,15 +4,27 @@ from pdf2image import convert_from_path
 from docx import Document
 import os
 import re
+import shutil
 import logging
 
 logger = logging.getLogger(__name__)
 
-# Set tesseract path
-pytesseract.pytesseract.tesseract_cmd = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
+# Resolve the Tesseract binary from PATH first (works on Linux/macOS);
+# fall back to the Windows install path, and finally let pytesseract
+# surface a clear error if neither exists.
+_tesseract = shutil.which("tesseract")
+if _tesseract:
+    pytesseract.pytesseract.tesseract_cmd = _tesseract
+else:
+    pytesseract.pytesseract.tesseract_cmd = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
 
-# Set poppler path (relative to project root)
-POPPLER_PATH = os.path.join(os.path.dirname(__file__), '..', 'tools', 'poppler-25.12.0', 'Library', 'bin')
+# Poppler path: configurable via POPPLER_PATH env var (e.g. on Linux
+# poppler is usually on PATH and no override is needed); defaults to
+# the bundled Windows layout relative to the project root.
+_default_poppler = os.path.join(os.path.dirname(__file__), '..', 'tools', 'poppler-25.12.0', 'Library', 'bin')
+POPPLER_PATH = os.getenv("POPPLER_PATH") or (
+    _default_poppler if os.path.isdir(_default_poppler) else None
+)
 
 
 def extract_pdf_text(path):
@@ -84,10 +96,10 @@ def extract_pdf_text(path):
 
 def ocr_pdf(path):
     """OCR scanned PDFs using Tesseract + Poppler."""
-    # Check if poppler path exists
-    if not os.path.isdir(POPPLER_PATH):
-        logger.error(f"Poppler not found at: {POPPLER_PATH}")
-        logger.error("Install poppler or update POPPLER_PATH in extractor.py")
+    # Check if poppler is available
+    if not POPPLER_PATH or not os.path.isdir(POPPLER_PATH):
+        logger.error(f"Poppler not found (POPPLER_PATH={POPPLER_PATH!r})")
+        logger.error("Install poppler (apt/brew/choco) or set the POPPLER_PATH env var")
         return ""
     
     # Check if tesseract is available
