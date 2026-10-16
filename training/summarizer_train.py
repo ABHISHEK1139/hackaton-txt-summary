@@ -170,9 +170,14 @@ def tokenize_and_format(batch, tokenizer: AutoTokenizer, args: argparse.Namespac
 
 def load_and_preprocess_dataset(tokenizer: AutoTokenizer, args: argparse.Namespace):
     cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tokenized_cache')
-    # v2 cache forces re-tokenization with task prefix + padding mask
-    train_cache = os.path.join(cache_dir, f'train_v2_{args.max_train_samples or "all"}')
-    eval_cache = os.path.join(cache_dir, f'eval_v2_{args.max_eval_samples or "all"}')
+    # Cache key includes everything that changes tokenization, so stale
+    # caches are never silently reused after arg changes.
+    cache_tag = (
+        f'v3_{args.model_name.replace("/", "_")}'
+        f'_src{args.max_source_length}_tgt{args.max_target_length}'
+    )
+    train_cache = os.path.join(cache_dir, f'train_{cache_tag}_{args.max_train_samples or "all"}')
+    eval_cache = os.path.join(cache_dir, f'eval_{cache_tag}_{args.max_eval_samples or "all"}')
 
     # Try loading from cache first
     if os.path.isdir(train_cache) and os.path.isdir(eval_cache):
@@ -297,12 +302,21 @@ def evaluate(model, dataloader, tokenizer, device, args):
     return average_loss, rouge_scores
 
 
-def save_checkpoint(model, tokenizer, base_dir: str, name: str):
+def save_checkpoint(model, tokenizer, base_dir: str, name: str,
+                    optimizer=None, scheduler=None):
     checkpoint_dir = os.path.abspath(os.path.join(base_dir, name))
     try:
         os.makedirs(checkpoint_dir, exist_ok=True)
         model.save_pretrained(checkpoint_dir)
         tokenizer.save_pretrained(checkpoint_dir)
+        # Persist optimizer + scheduler state so a resume continues the
+        # LR schedule instead of restarting it from step 0
+        if optimizer is not None:
+            torch.save(optimizer.state_dict(),
+                       os.path.join(checkpoint_dir, "optimizer.pt"))
+        if scheduler is not None:
+            torch.save(scheduler.state_dict(),
+                       os.path.join(checkpoint_dir, "scheduler.pt"))
         saved_files = os.listdir(checkpoint_dir)
         logger.info(f'✅ SAVED checkpoint to {checkpoint_dir} ({len(saved_files)} files)')
         return checkpoint_dir
@@ -311,7 +325,8 @@ def save_checkpoint(model, tokenizer, base_dir: str, name: str):
         return None
 
 
-def train_loop(model, tokenizer, train_loader, eval_loader, args, start_epoch, resume_step):
+def train_loop(model, tokenizer, train_loader, eval_loader, args, start_epoch,
+               resume_step, resume_opt_sched=None, initial_global_step=0):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     model.to(device)
 
@@ -327,8 +342,20 @@ def train_loop(model, tokenizer, train_loader, eval_loader, args, start_epoch, r
         'linear', optimizer=optimizer, num_warmup_steps=args.warmup_steps, num_training_steps=total_training_steps
     )
 
+    # On resume, restore optimizer/scheduler state so the LR schedule
+    # continues where it left off instead of restarting high
+    if resume_opt_sched:
+        opt_path, sched_path = resume_opt_sched
+        try:
+            optimizer.load_state_dict(torch.load(opt_path, map_location="cpu"))
+            scheduler.load_state_dict(torch.load(sched_path, map_location="cpu"))
+            logger.info("🔄 Restored optimizer + scheduler state from checkpoint")
+        except Exception as e:
+            logger.warning(f"Could not restore optimizer/scheduler state: {e} "
+                           f"(continuing with fresh optimizer)")
+
     scaler = torch.cuda.amp.GradScaler(enabled=args.fp16)
-    global_step = 0
+    global_step = initial_global_step
     model.train()
 
     steps_per_epoch = len(train_loader) // args.gradient_accumulation_steps
@@ -391,7 +418,9 @@ def train_loop(model, tokenizer, train_loader, eval_loader, args, start_epoch, r
                 # Step checkpoint with state tracking
                 if args.save_steps > 0 and global_step % args.save_steps == 0:
                     ckpt_name = f'step-E{epoch}-S{step}'
-                    ckpt_path = save_checkpoint(model, tokenizer, args.checkpoint_dir, ckpt_name)
+                    ckpt_path = save_checkpoint(
+                        model, tokenizer, args.checkpoint_dir, ckpt_name,
+                        optimizer=optimizer, scheduler=scheduler)
                     if ckpt_path:
                         save_state(args.checkpoint_dir, epoch=start_epoch, step=step, global_step=global_step, checkpoint_path=ckpt_path)
                     # Keep only last 2 step checkpoints
@@ -411,7 +440,9 @@ def train_loop(model, tokenizer, train_loader, eval_loader, args, start_epoch, r
         logger.info(f'✅ Epoch {epoch}/{args.num_train_epochs} done | avg_loss={avg_loss:.4f} | time={e_mins}m{e_secs:02d}s')
 
         if args.save_epochs > 0 and epoch % args.save_epochs == 0:
-            ckpt_path = save_checkpoint(model, tokenizer, args.checkpoint_dir, f'epoch-{epoch}')
+            ckpt_path = save_checkpoint(
+                model, tokenizer, args.checkpoint_dir, f'epoch-{epoch}',
+                optimizer=optimizer, scheduler=scheduler)
             if ckpt_path:
                 save_state(args.checkpoint_dir, epoch=epoch, step=0, global_step=global_step, checkpoint_path=ckpt_path)
             
@@ -433,6 +464,8 @@ def main():
     # Auto-detect resume
     resume_path, start_epoch, resume_step = find_latest_checkpoint(args.checkpoint_dir)
 
+    resume_opt_sched = None
+    resume_global_step = 0
     if resume_path:
         logger.info(f"🔄 RESUMING from: {resume_path}")
         logger.info(f"   Completed epoch: {start_epoch}, resume step: {resume_step}")
@@ -447,6 +480,16 @@ def main():
                     shutil.rmtree(old_path, ignore_errors=True)
                     logger.info(f"   🗑️ Cleaned: {d}")
         model = AutoModelForSeq2SeqLM.from_pretrained(resume_path)
+        # Restore optimizer/scheduler state + global step when available
+        opt_file = os.path.join(resume_path, "optimizer.pt")
+        sched_file = os.path.join(resume_path, "scheduler.pt")
+        if os.path.isfile(opt_file) and os.path.isfile(sched_file):
+            resume_opt_sched = (opt_file, sched_file)
+        else:
+            logger.warning("   ⚠️ No optimizer/scheduler state in checkpoint — LR schedule restarts")
+        state = load_state(args.checkpoint_dir)
+        if state:
+            resume_global_step = state.get("global_step", 0)
     else:
         logger.info(f"🆕 Starting fresh training")
         model = AutoModelForSeq2SeqLM.from_pretrained(args.model_name)
@@ -461,7 +504,9 @@ def main():
         tokenized_eval, batch_size=args.per_device_eval_batch_size
     )
 
-    train_loop(model, tokenizer, train_loader, eval_loader, args, start_epoch, resume_step)
+    train_loop(model, tokenizer, train_loader, eval_loader, args, start_epoch,
+               resume_step, resume_opt_sched=resume_opt_sched,
+               initial_global_step=resume_global_step)
 
 
 if __name__ == '__main__':
